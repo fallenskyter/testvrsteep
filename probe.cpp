@@ -1,6 +1,8 @@
-// SteepVR Probe v0.2 - research tool, NOT a VR mod yet.
+// SteepVR Probe v0.3 - research tool, NOT a VR mod yet.
 // dinput8.dll proxy. Hooks only IDXGISwapChain::Present (via shared vtable) and logs
 // frametimes + adapter/swapchain info to steepvr_probe.log next to the DLL.
+// Stages (set in steepvr_probe.ini next to the DLL, [probe] stage=N):
+//   0 = pure proxy, does nothing   1 = + writes log line   2 = + helper thread (no D3D)   3 = + Present hook
 // Remove by deleting dinput8.dll from the game folder.
 #include <windows.h>
 #include <d3d11.h>
@@ -23,11 +25,33 @@ static void Log(const char* fmt, ...) {
     fflush(g_log);
 }
 
+static bool g_enabled = false;
+static int  g_stage = -1;
+static DWORD WINAPI InitThread(LPVOID);
+
+static void EnsureInit() {
+    if (g_stage >= 0 || !g_enabled) return;
+    char dir[MAX_PATH];
+    GetModuleFileNameA(g_self, dir, MAX_PATH);
+    char* slash = strrchr(dir, '\\');
+    if (slash) *(slash + 1) = 0;
+    char ini[MAX_PATH], logp[MAX_PATH];
+    strcpy_s(ini, dir);  strcat_s(ini, "steepvr_probe.ini");
+    strcpy_s(logp, dir); strcat_s(logp, "steepvr_probe.log");
+    g_stage = (int)GetPrivateProfileIntA("probe", "stage", 1, ini);
+    if (g_stage >= 1) {
+        fopen_s(&g_log, logp, "w");
+        Log("SteepVR Probe v0.3, stage %d: proxy loaded, DirectInput8Create called", g_stage);
+    }
+    if (g_stage >= 2) CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
+}
+
 // ---- dinput8 proxy: forward to the real system DLL ----
 typedef HRESULT (WINAPI *DI8Create_t)(HINSTANCE, DWORD, REFIID, LPVOID*, LPUNKNOWN);
 extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(
     HINSTANCE inst, DWORD ver, REFIID riid, LPVOID* out, LPUNKNOWN outer) {
     static DI8Create_t real = nullptr;
+    EnsureInit();
     if (!real) {
         char sys[MAX_PATH];
         GetSystemDirectoryA(sys, MAX_PATH);
@@ -96,14 +120,12 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
 }
 
 static DWORD WINAPI InitThread(LPVOID) {
-    char path[MAX_PATH];
-    GetModuleFileNameA(g_self, path, MAX_PATH);
-    char* slash = strrchr(path, '\\');
-    if (slash) *(slash + 1) = 0;
-    strcat_s(path, "steepvr_probe.log");
-    fopen_s(&g_log, path, "w");
-    Log("SteepVR Probe v0.2 started");
-
+    Log("thread: started");
+    if (g_stage < 3) {
+        Sleep(10000);
+        Log("thread: alive after 10 s (stage %d, no D3D touched)", g_stage);
+        return 0;
+    }
     while (!GetModuleHandleA("d3d11.dll") || !GetModuleHandleA("dxgi.dll")) Sleep(200);
     Log("step 1: d3d11 + dxgi loaded, waiting 10 s");
     Sleep(10000);
@@ -156,10 +178,8 @@ BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
         const char* name = strrchr(exe, '\\');
         name = name ? name + 1 : exe;
-        if (_stricmp(name, "Steep.exe") != 0) return TRUE;   // do nothing in other processes
         g_self = h;
-        DisableThreadLibraryCalls(h);
-        CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
+        g_enabled = (_stricmp(name, "Steep.exe") == 0);
     }
     return TRUE;
 }
