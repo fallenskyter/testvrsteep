@@ -1,7 +1,7 @@
-// SteepVR Probe v0.1 - research tool, NOT a VR mod yet.
-// Loads as a dinput8.dll proxy, hooks D3D11 Present + draw calls via shared vtables,
-// and writes steepvr_probe.log next to the DLL: adapter, swapchain, frametimes, draw counts.
-// Remove by deleting dinput8.dll from the game folder. Nothing else is modified.
+// SteepVR Probe v0.2 - research tool, NOT a VR mod yet.
+// dinput8.dll proxy. Hooks only IDXGISwapChain::Present (via shared vtable) and logs
+// frametimes + adapter/swapchain info to steepvr_probe.log next to the DLL.
+// Remove by deleting dinput8.dll from the game folder.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -13,7 +13,6 @@
 
 static HMODULE g_self = nullptr;
 static FILE*   g_log  = nullptr;
-static volatile LONG g_draws = 0;
 
 static void Log(const char* fmt, ...) {
     if (!g_log) return;
@@ -39,44 +38,19 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(
     return real ? real(inst, ver, riid, out, outer) : E_FAIL;
 }
 
-// ---- hook types ----
 typedef HRESULT (STDMETHODCALLTYPE *Present_t)(IDXGISwapChain*, UINT, UINT);
-typedef void (STDMETHODCALLTYPE *DrawIdx_t)(ID3D11DeviceContext*, UINT, UINT, INT);
-typedef void (STDMETHODCALLTYPE *Draw_t)(ID3D11DeviceContext*, UINT, UINT);
-typedef void (STDMETHODCALLTYPE *DrawIdxInst_t)(ID3D11DeviceContext*, UINT, UINT, UINT, INT, UINT);
-typedef void (STDMETHODCALLTYPE *DrawInst_t)(ID3D11DeviceContext*, UINT, UINT, UINT, UINT);
-
-static Present_t    oPresent = nullptr;
-static DrawIdx_t    oDrawIdx = nullptr;
-static Draw_t       oDraw = nullptr;
-static DrawIdxInst_t oDrawIdxInst = nullptr;
-static DrawInst_t   oDrawInst = nullptr;
-
-static void STDMETHODCALLTYPE HkDrawIdx(ID3D11DeviceContext* c, UINT a, UINT b, INT d) {
-    InterlockedIncrement(&g_draws); oDrawIdx(c, a, b, d);
-}
-static void STDMETHODCALLTYPE HkDraw(ID3D11DeviceContext* c, UINT a, UINT b) {
-    InterlockedIncrement(&g_draws); oDraw(c, a, b);
-}
-static void STDMETHODCALLTYPE HkDrawIdxInst(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, INT e, UINT f) {
-    InterlockedIncrement(&g_draws); oDrawIdxInst(c, a, b, d, e, f);
-}
-static void STDMETHODCALLTYPE HkDrawInst(ID3D11DeviceContext* c, UINT a, UINT b, UINT d, UINT e) {
-    InterlockedIncrement(&g_draws); oDrawInst(c, a, b, d, e);
-}
-
+static Present_t oPresent = nullptr;
 static std::vector<double> g_ft;
-static double g_drawSum = 0;
 
 static void Report() {
     std::vector<double> s = g_ft;
     std::sort(s.begin(), s.end());
     double sum = 0; for (double v : s) sum += v;
-    double avg = sum / s.size();
-    double p99 = s[(size_t)(s.size() * 0.99)];
-    Log("[%zu frames] avg %.2f ms (%.1f FPS) | 1%% low %.2f ms (%.1f FPS) | max %.2f ms | draws/frame %.0f",
-        s.size(), avg, 1000.0 / avg, p99, 1000.0 / p99, s.back(), g_drawSum / s.size());
-    g_ft.clear(); g_drawSum = 0;
+    double avg = sum / (double)s.size();
+    double p99 = s[(size_t)((double)s.size() * 0.99)];
+    Log("[%zu frames] avg %.2f ms (%.1f FPS) | 1%% low %.2f ms (%.1f FPS) | max %.2f ms",
+        s.size(), avg, 1000.0 / avg, p99, 1000.0 / p99, s.back());
+    g_ft.clear();
 }
 
 static void DescribeOnce(IDXGISwapChain* sc) {
@@ -116,19 +90,9 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         g_ft.push_back((double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart);
         last = now;
-        g_drawSum += (double)InterlockedExchange(&g_draws, 0);
         if (g_ft.size() >= 600) Report();
     }
     return oPresent(sc, sync, flags);
-}
-
-template <class T>
-static void PatchVtbl(void** vtbl, int idx, T hook, T* orig) {
-    DWORD old;
-    VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_READWRITE, &old);
-    *orig = (T)vtbl[idx];
-    vtbl[idx] = (void*)hook;
-    VirtualProtect(&vtbl[idx], sizeof(void*), old, &old);
 }
 
 static DWORD WINAPI InitThread(LPVOID) {
@@ -138,9 +102,11 @@ static DWORD WINAPI InitThread(LPVOID) {
     if (slash) *(slash + 1) = 0;
     strcat_s(path, "steepvr_probe.log");
     fopen_s(&g_log, path, "w");
-    Log("SteepVR Probe v0.1 started");
+    Log("SteepVR Probe v0.2 started");
 
-    while (!GetModuleHandleA("d3d11.dll") || !GetModuleHandleA("dxgi.dll")) Sleep(100);
+    while (!GetModuleHandleA("d3d11.dll") || !GetModuleHandleA("dxgi.dll")) Sleep(200);
+    Log("step 1: d3d11 + dxgi loaded, waiting 10 s");
+    Sleep(10000);
 
     WNDCLASSA wc = {};
     wc.lpfnWndProc = DefWindowProcA;
@@ -148,6 +114,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     wc.lpszClassName = "SteepVRProbeWnd";
     RegisterClassA(&wc);
     HWND hw = CreateWindowA(wc.lpszClassName, "", WS_OVERLAPPED, 0, 0, 100, 100, nullptr, nullptr, g_self, nullptr);
+    Log("step 2: dummy window %p", (void*)hw);
 
     DXGI_SWAP_CHAIN_DESC sd = {};
     sd.BufferCount = 1;
@@ -164,26 +131,32 @@ static DWORD WINAPI InitThread(LPVOID) {
     ID3D11Device* dev = nullptr;
     ID3D11DeviceContext* ctx = nullptr;
     D3D_FEATURE_LEVEL fl;
-    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0,
         nullptr, 0, D3D11_SDK_VERSION, &sd, &sc, &dev, &fl, &ctx);
-    if (FAILED(hr)) { Log("Dummy device creation FAILED hr=0x%08x", (unsigned)hr); return 0; }
+    Log("step 3: WARP dummy device hr=0x%08x", (unsigned)hr);
+    if (FAILED(hr)) return 0;
 
-    void** scv = *(void***)sc;     // IDXGISwapChain: Present = 8
-    void** cv  = *(void***)ctx;    // ID3D11DeviceContext: DrawIndexed=12, Draw=13, DrawIndexedInstanced=20, DrawInstanced=21
-    PatchVtbl(scv, 8,  HkPresent,     &oPresent);
-    PatchVtbl(cv,  12, HkDrawIdx,     &oDrawIdx);
-    PatchVtbl(cv,  13, HkDraw,        &oDraw);
-    PatchVtbl(cv,  20, HkDrawIdxInst, &oDrawIdxInst);
-    PatchVtbl(cv,  21, HkDrawInst,    &oDrawInst);
-    Log("Hooks installed (Present + 4 draw calls)");
+    void** scv = *(void***)sc;   // IDXGISwapChain: Present = index 8
+    DWORD old;
+    VirtualProtect(&scv[8], sizeof(void*), PAGE_READWRITE, &old);
+    oPresent = (Present_t)scv[8];
+    scv[8] = (void*)HkPresent;
+    VirtualProtect(&scv[8], sizeof(void*), old, &old);
+    Log("step 4: Present hooked (orig %p)", (void*)oPresent);
 
     ctx->Release(); dev->Release(); sc->Release();
     DestroyWindow(hw);
+    Log("step 5: dummy objects released, waiting for game Present");
     return 0;
 }
 
 BOOL APIENTRY DllMain(HMODULE h, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        char exe[MAX_PATH];
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        const char* name = strrchr(exe, '\\');
+        name = name ? name + 1 : exe;
+        if (_stricmp(name, "Steep.exe") != 0) return TRUE;   // do nothing in other processes
         g_self = h;
         DisableThreadLibraryCalls(h);
         CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
