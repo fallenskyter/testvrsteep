@@ -1,4 +1,4 @@
-// SteepVR Probe v0.4 - research tool, NOT a VR mod yet.
+// SteepVR Probe v0.5 - research tool, NOT a VR mod yet.
 // dinput8.dll proxy. Stages (steepvr_probe.ini next to the DLL, [probe] stage=N):
 //   0 = pure proxy   1 = + log line   2 = + helper thread   3 = + Present hook (frametimes)
 //   4 = + constant-buffer capture: press hotkey (default F9) in-game; for 2 frames the probe
@@ -45,7 +45,7 @@ static void EnsureInit() {
     g_hotkey = (int)GetPrivateProfileIntA("probe", "hotkey", 0x78, ini);
     if (g_stage >= 1) {
         fopen_s(&g_log, logp, "w");
-        Log("SteepVR Probe v0.4, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
+        Log("SteepVR Probe v0.5, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
     }
     if (g_stage >= 2) CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
 }
@@ -71,6 +71,8 @@ static SRWLOCK g_lock = SRWLOCK_INIT;
 static volatile LONG g_cap = 0;
 static int  g_capFrames = 0;
 static LONG g_nMap = 0, g_nUnmap = 0, g_nUpd = 0;
+static volatile LONG g_tMap = 0, g_tUnmap = 0, g_tUpd = 0;   // always-on totals
+static void** g_dummyCv = nullptr;
 
 struct CbRec   { void* res; UINT bytes; int writes; int nf; float f[48]; };
 struct MatHit  { void* res; UINT off; int type; int count; float m[16]; };
@@ -169,6 +171,7 @@ static Unmap_t oUnmap = nullptr;
 static UpdSub_t oUpd = nullptr;
 
 static HRESULT STDMETHODCALLTYPE HkMap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s, D3D11_MAP t, UINT f, D3D11_MAPPED_SUBRESOURCE* o) {
+    InterlockedIncrement(&g_tMap);
     HRESULT hr = oMap(c, r, s, t, f, o);
     if (g_cap) {
         InterlockedIncrement(&g_nMap);
@@ -182,6 +185,7 @@ static HRESULT STDMETHODCALLTYPE HkMap(ID3D11DeviceContext* c, ID3D11Resource* r
 }
 
 static void STDMETHODCALLTYPE HkUnmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s) {
+    InterlockedIncrement(&g_tUnmap);
     if (g_cap) {
         InterlockedIncrement(&g_nUnmap);
         void* data = nullptr;
@@ -201,6 +205,7 @@ static void STDMETHODCALLTYPE HkUnmap(ID3D11DeviceContext* c, ID3D11Resource* r,
 }
 
 static void STDMETHODCALLTYPE HkUpd(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* src, UINT rp, UINT dp) {
+    InterlockedIncrement(&g_tUpd);
     if (g_cap) {
         InterlockedIncrement(&g_nUpd);
         UINT bytes = 0;
@@ -251,6 +256,33 @@ static void Dump() {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+template <class T>
+static void PatchVtbl(void** vtbl, int idx, T hook, T* orig) {
+    DWORD old;
+    VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_READWRITE, &old);
+    *orig = (T)vtbl[idx];
+    vtbl[idx] = (void*)hook;
+    VirtualProtect(&vtbl[idx], sizeof(void*), old, &old);
+}
+
+static void HookRealContext(IDXGISwapChain* sc) {
+    ID3D11Device* dev = nullptr;
+    if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev))) { Log("HookRealContext: GetDevice failed"); return; }
+    ID3D11DeviceContext* ctx = nullptr;
+    dev->GetImmediateContext(&ctx);
+    if (ctx) {
+        void** cv = *(void***)ctx;   // ID3D11DeviceContext: Map = 14, Unmap = 15, UpdateSubresource = 48
+        Log("real context vtable %p | dummy WARP context vtable %p | %s",
+            (void*)cv, (void*)g_dummyCv, cv == g_dummyCv ? "SAME" : "DIFFERENT");
+        PatchVtbl(cv, 14, HkMap,   &oMap);
+        PatchVtbl(cv, 15, HkUnmap, &oUnmap);
+        PatchVtbl(cv, 48, HkUpd,   &oUpd);
+        Log("Map/Unmap/UpdateSubresource hooked on the REAL immediate context (capture armed, press hotkey in-game)");
+        ctx->Release();
+    }
+    dev->Release();
+}
+
 // ================= Present hook =================
 typedef HRESULT (STDMETHODCALLTYPE *Present_t)(IDXGISwapChain*, UINT, UINT);
 static Present_t oPresent = nullptr;
@@ -265,6 +297,12 @@ static void Report() {
     Log("[%zu frames] avg %.2f ms (%.1f FPS) | 1%% low %.2f ms (%.1f FPS) | max %.2f ms",
         s.size(), avg, 1000.0 / avg, p99, 1000.0 / p99, s.back());
     g_ft.clear();
+    if (g_stage >= 4) {
+        Log("  ctx calls per frame: Map %.1f | Unmap %.1f | UpdateSubresource %.1f",
+            (double)InterlockedExchange(&g_tMap, 0) / (double)s.size(),
+            (double)InterlockedExchange(&g_tUnmap, 0) / (double)s.size(),
+            (double)InterlockedExchange(&g_tUpd, 0) / (double)s.size());
+    }
 }
 
 static void DescribeOnce(IDXGISwapChain* sc) {
@@ -301,6 +339,7 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
         QueryPerformanceCounter(&last);
         Log("First Present, swapchain %p", (void*)sc);
         DescribeOnce(sc);
+        if (g_stage >= 4) HookRealContext(sc);
     } else if (sc == mainSc) {
         LARGE_INTEGER now; QueryPerformanceCounter(&now);
         g_ft.push_back((double)(now.QuadPart - last.QuadPart) * 1000.0 / (double)freq.QuadPart);
@@ -324,15 +363,6 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
         }
     }
     return oPresent(sc, sync, flags);
-}
-
-template <class T>
-static void PatchVtbl(void** vtbl, int idx, T hook, T* orig) {
-    DWORD old;
-    VirtualProtect(&vtbl[idx], sizeof(void*), PAGE_READWRITE, &old);
-    *orig = (T)vtbl[idx];
-    vtbl[idx] = (void*)hook;
-    VirtualProtect(&vtbl[idx], sizeof(void*), old, &old);
 }
 
 static DWORD WINAPI InitThread(LPVOID) {
@@ -378,13 +408,7 @@ static DWORD WINAPI InitThread(LPVOID) {
     PatchVtbl(scv, 8, HkPresent, &oPresent);
     Log("step 4: Present hooked (orig %p)", (void*)oPresent);
 
-    if (g_stage >= 4) {
-        void** cv = *(void***)ctx; // ID3D11DeviceContext: Map = 14, Unmap = 15, UpdateSubresource = 48
-        PatchVtbl(cv, 14, HkMap,   &oMap);
-        PatchVtbl(cv, 15, HkUnmap, &oUnmap);
-        PatchVtbl(cv, 48, HkUpd,   &oUpd);
-        Log("step 4b: Map/Unmap/UpdateSubresource hooked (capture armed, press hotkey in-game)");
-    }
+    g_dummyCv = *(void***)ctx;
 
     ctx->Release(); dev->Release(); sc->Release();
     DestroyWindow(hw);
