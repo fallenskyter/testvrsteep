@@ -1,10 +1,10 @@
-// SteepVR Probe v0.5 - research tool, NOT a VR mod yet.
+// SteepVR Probe v0.6 - research tool, NOT a VR mod yet.
 // dinput8.dll proxy. Stages (steepvr_probe.ini next to the DLL, [probe] stage=N):
 //   0 = pure proxy   1 = + log line   2 = + helper thread   3 = + Present hook (frametimes)
-//   4 = + constant-buffer capture: press hotkey (default F9) in-game; for 2 frames the probe
-//       scans data written to D3D11 constant buffers for projection / view-like matrices
-//       and dumps candidates to the log. Read-only: never modifies game data.
-// Remove by deleting dinput8.dll from the game folder.
+//   4 = + hooks Map/Unmap/UpdateSubresource on the game's real immediate context;
+//       hotkey (default F9) captures 2 frames and dumps matrix candidates + buffer kinds
+//   5 = + also hooks DEFERRED contexts (class vtable via a probe instance) and counts ExecuteCommandList
+// Read-only: never modifies game data. Remove by deleting dinput8.dll from the game folder.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -45,7 +45,7 @@ static void EnsureInit() {
     g_hotkey = (int)GetPrivateProfileIntA("probe", "hotkey", 0x78, ini);
     if (g_stage >= 1) {
         fopen_s(&g_log, logp, "w");
-        Log("SteepVR Probe v0.5, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
+        Log("SteepVR Probe v0.6, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
     }
     if (g_stage >= 2) CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
 }
@@ -66,20 +66,21 @@ extern "C" __declspec(dllexport) HRESULT WINAPI DirectInput8Create(
     return real ? real(inst, ver, riid, out, outer) : E_FAIL;
 }
 
-// ================= capture machinery (stage 4) =================
+// ================= capture machinery =================
 static SRWLOCK g_lock = SRWLOCK_INIT;
 static volatile LONG g_cap = 0;
 static int  g_capFrames = 0;
-static LONG g_nMap = 0, g_nUnmap = 0, g_nUpd = 0;
-static volatile LONG g_tMap = 0, g_tUnmap = 0, g_tUpd = 0;   // always-on totals
-static void** g_dummyCv = nullptr;
+static volatile LONG g_nMap = 0, g_nUnmap = 0, g_nUpd = 0;                 // per capture
+static volatile LONG g_tMap[2] = {0,0}, g_tUnmap[2] = {0,0}, g_tUpd[2] = {0,0}, g_tExec = 0;  // always-on, [0]=immediate [1]=deferred
 
-struct CbRec   { void* res; UINT bytes; int writes; int nf; float f[48]; };
-struct MatHit  { void* res; UINT off; int type; int count; float m[16]; };
+struct CbRec   { void* res; UINT bytes; UINT bind; int writes; int nf; float f[48]; };
+struct MatHit  { void* res; UINT bytes; UINT bind; UINT off; int type; int count; float m[16]; };
 struct Pending { ID3D11DeviceContext* ctx; ID3D11Resource* res; void* data; };
+struct KindRec { int ctxK, dim, mapType; UINT bytes, bind, usage; int count; };
 static std::vector<CbRec>   g_cb;
 static std::vector<MatHit>  g_hits;
 static std::vector<Pending> g_pending;
+static std::vector<KindRec> g_kinds;
 
 static bool Near(float a, float b, float t) { return fabsf(a - b) <= t; }
 
@@ -113,12 +114,12 @@ static int Classify(const float* m) {
     return 0;
 }
 
-static void OnCBWrite(void* res, const char* data, UINT bytes) {
+static void OnCBWrite(void* res, const char* data, UINT bytes, UINT bind) {
     AcquireSRWLockExclusive(&g_lock);
     CbRec* rec = nullptr;
     for (auto& r : g_cb) if (r.res == res && r.bytes == bytes) { rec = &r; break; }
     if (!rec && g_cb.size() < 600) {
-        CbRec n = {}; n.res = res; n.bytes = bytes;
+        CbRec n = {}; n.res = res; n.bytes = bytes; n.bind = bind;
         n.nf = (int)std::min<UINT>(bytes / 4, 48);
         memcpy(n.f, data, (size_t)n.nf * 4);       // first write only
         g_cb.push_back(n);
@@ -132,7 +133,7 @@ static void OnCBWrite(void* res, const char* data, UINT bytes) {
         MatHit* h = nullptr;
         for (auto& x : g_hits) if (x.res == res && x.off == off && x.type == t) { h = &x; break; }
         if (!h && g_hits.size() < 3000) {
-            MatHit n = {}; n.res = res; n.off = off; n.type = t;
+            MatHit n = {}; n.res = res; n.bytes = bytes; n.bind = bind; n.off = off; n.type = t;
             memcpy(n.m, m, 64);
             g_hits.push_back(n);
             h = &g_hits.back();
@@ -146,46 +147,72 @@ static bool SafeCopy(void* dst, const void* src, size_t n) {
     __try { memcpy(dst, src, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 
-static bool IsCB(ID3D11Resource* r, UINT* bytes) {
+static bool BufInfo(ID3D11Resource* r, UINT* bytes, UINT* bind) {
     D3D11_RESOURCE_DIMENSION dim;
     r->GetType(&dim);
     if (dim != D3D11_RESOURCE_DIMENSION_BUFFER) return false;
     D3D11_BUFFER_DESC d;
     ((ID3D11Buffer*)r)->GetDesc(&d);
-    if (!(d.BindFlags & D3D11_BIND_CONSTANT_BUFFER)) return false;
     *bytes = d.ByteWidth;
+    *bind = d.BindFlags;
     return true;
 }
 
-static void ScanResource(ID3D11Resource* r, const void* data, UINT bytes) {
+static void ScanResource(ID3D11Resource* r, const void* data, UINT bytes, UINT bind) {
     if (bytes > 65536) bytes = 65536;
     std::vector<char> tmp(bytes);
-    if (SafeCopy(tmp.data(), data, bytes)) OnCBWrite(r, tmp.data(), bytes);
+    if (SafeCopy(tmp.data(), data, bytes)) OnCBWrite(r, tmp.data(), bytes, bind);
+}
+
+static void RecordKind(ID3D11Resource* r, int mapType, int K) {
+    KindRec k = {};
+    k.ctxK = K; k.mapType = mapType; k.count = 1;
+    D3D11_RESOURCE_DIMENSION dim;
+    r->GetType(&dim);
+    k.dim = (int)dim;
+    if (dim == D3D11_RESOURCE_DIMENSION_BUFFER) {
+        D3D11_BUFFER_DESC d;
+        ((ID3D11Buffer*)r)->GetDesc(&d);
+        k.bytes = d.ByteWidth; k.bind = d.BindFlags; k.usage = (UINT)d.Usage;
+    }
+    AcquireSRWLockExclusive(&g_lock);
+    bool found = false;
+    for (auto& x : g_kinds)
+        if (x.ctxK == k.ctxK && x.dim == k.dim && x.mapType == k.mapType && x.bytes == k.bytes && x.bind == k.bind && x.usage == k.usage) { x.count++; found = true; break; }
+    if (!found && g_kinds.size() < 300) g_kinds.push_back(k);
+    ReleaseSRWLockExclusive(&g_lock);
 }
 
 typedef HRESULT (STDMETHODCALLTYPE *Map_t)(ID3D11DeviceContext*, ID3D11Resource*, UINT, D3D11_MAP, UINT, D3D11_MAPPED_SUBRESOURCE*);
 typedef void (STDMETHODCALLTYPE *Unmap_t)(ID3D11DeviceContext*, ID3D11Resource*, UINT);
 typedef void (STDMETHODCALLTYPE *UpdSub_t)(ID3D11DeviceContext*, ID3D11Resource*, UINT, const D3D11_BOX*, const void*, UINT, UINT);
-static Map_t oMap = nullptr;
-static Unmap_t oUnmap = nullptr;
-static UpdSub_t oUpd = nullptr;
+typedef void (STDMETHODCALLTYPE *ExecCL_t)(ID3D11DeviceContext*, ID3D11CommandList*, BOOL);
+static Map_t    oMapA[2]   = {};
+static Unmap_t  oUnmapA[2] = {};
+static UpdSub_t oUpdA[2]   = {};
+static ExecCL_t oExec = nullptr;
 
-static HRESULT STDMETHODCALLTYPE HkMap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s, D3D11_MAP t, UINT f, D3D11_MAPPED_SUBRESOURCE* o) {
-    InterlockedIncrement(&g_tMap);
-    HRESULT hr = oMap(c, r, s, t, f, o);
+template <int K>
+static HRESULT STDMETHODCALLTYPE HkMapT(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s, D3D11_MAP t, UINT f, D3D11_MAPPED_SUBRESOURCE* o) {
+    InterlockedIncrement(&g_tMap[K]);
+    HRESULT hr = oMapA[K](c, r, s, t, f, o);
     if (g_cap) {
         InterlockedIncrement(&g_nMap);
-        if (SUCCEEDED(hr) && o && o->pData && t != D3D11_MAP_READ) {
-            AcquireSRWLockExclusive(&g_lock);
-            if (g_pending.size() < 4096) g_pending.push_back({ c, r, o->pData });
-            ReleaseSRWLockExclusive(&g_lock);
+        if (SUCCEEDED(hr) && o && o->pData) {
+            RecordKind(r, (int)t, K);
+            if (t != D3D11_MAP_READ) {
+                AcquireSRWLockExclusive(&g_lock);
+                if (g_pending.size() < 4096) g_pending.push_back({ c, r, o->pData });
+                ReleaseSRWLockExclusive(&g_lock);
+            }
         }
     }
     return hr;
 }
 
-static void STDMETHODCALLTYPE HkUnmap(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s) {
-    InterlockedIncrement(&g_tUnmap);
+template <int K>
+static void STDMETHODCALLTYPE HkUnmapT(ID3D11DeviceContext* c, ID3D11Resource* r, UINT s) {
+    InterlockedIncrement(&g_tUnmap[K]);
     if (g_cap) {
         InterlockedIncrement(&g_nUnmap);
         void* data = nullptr;
@@ -198,23 +225,29 @@ static void STDMETHODCALLTYPE HkUnmap(ID3D11DeviceContext* c, ID3D11Resource* r,
             }
         }
         ReleaseSRWLockExclusive(&g_lock);
-        UINT bytes = 0;
-        if (data && IsCB(r, &bytes)) ScanResource(r, data, bytes);
+        UINT bytes = 0, bind = 0;
+        if (data && BufInfo(r, &bytes, &bind)) ScanResource(r, data, bytes, bind);
     }
-    oUnmap(c, r, s);
+    oUnmapA[K](c, r, s);
 }
 
-static void STDMETHODCALLTYPE HkUpd(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* src, UINT rp, UINT dp) {
-    InterlockedIncrement(&g_tUpd);
+template <int K>
+static void STDMETHODCALLTYPE HkUpdT(ID3D11DeviceContext* c, ID3D11Resource* r, UINT sub, const D3D11_BOX* box, const void* src, UINT rp, UINT dp) {
+    InterlockedIncrement(&g_tUpd[K]);
     if (g_cap) {
         InterlockedIncrement(&g_nUpd);
-        UINT bytes = 0;
-        if (src && IsCB(r, &bytes)) {
+        UINT bytes = 0, bind = 0;
+        if (src && BufInfo(r, &bytes, &bind)) {
             if (box && box->right > box->left) bytes = std::min<UINT>(bytes, box->right - box->left);
-            ScanResource(r, src, bytes);
+            ScanResource(r, src, bytes, bind);
         }
     }
-    oUpd(c, r, sub, box, src, rp, dp);
+    oUpdA[K](c, r, sub, box, src, rp, dp);
+}
+
+static void STDMETHODCALLTYPE HkExec(ID3D11DeviceContext* c, ID3D11CommandList* l, BOOL rs) {
+    InterlockedIncrement(&g_tExec);
+    oExec(c, l, rs);
 }
 
 static void FmtFloats(char* out, size_t n, const float* f, int cnt) {
@@ -226,36 +259,43 @@ static void FmtFloats(char* out, size_t n, const float* f, int cnt) {
 
 static void Dump() {
     AcquireSRWLockExclusive(&g_lock);
-    Log("=== CAPTURE DUMP === calls seen: Map=%ld Unmap=%ld UpdateSubresource=%ld | constant buffers written: %zu | matrix-like hits: %zu",
-        g_nMap, g_nUnmap, g_nUpd, g_cb.size(), g_hits.size());
+    Log("=== CAPTURE DUMP === calls seen: Map=%ld Unmap=%ld UpdateSubresource=%ld | buffers written: %zu | matrix-like hits: %zu",
+        (long)g_nMap, (long)g_nUnmap, (long)g_nUpd, g_cb.size(), g_hits.size());
     char buf[1024];
-    int manyRot = 0;
-    for (auto& h : g_hits) {
-        FmtFloats(buf, sizeof(buf), h.m, 16);
-        if (h.type == 1 || h.type == 2) {
-            float b = h.m[5];
-            Log("PROJ type%d buf=%p off=%u count=%d aspect=%.4f vfov=%.2f deg | %s",
-                h.type, h.res, h.off, h.count, h.m[5] / h.m[0], 2.0 * atan(1.0 / b) * 57.29578, buf);
-        }
+    int n = 0;
+    for (auto& k : g_kinds) {
+        if (n++ >= 100) break;
+        Log("KIND ctx=%s dim=%d(1=buf,3=tex2d) bytes=%u bind=0x%x usage=%u maptype=%d count=%d",
+            k.ctxK ? "deferred" : "immediate", k.dim, k.bytes, k.bind, k.usage, k.mapType, k.count);
     }
+    n = 0;
+    for (auto& h : g_hits) {
+        if ((h.type != 1 && h.type != 2) || n++ >= 100) continue;
+        FmtFloats(buf, sizeof(buf), h.m, 16);
+        Log("PROJ type%d buf=%p bytes=%u bind=0x%x off=%u count=%d aspect=%.4f vfov=%.2f deg | %s",
+            h.type, h.res, h.bytes, h.bind, h.off, h.count, h.m[5] / h.m[0], 2.0 * atan(1.0 / h.m[5]) * 57.29578, buf);
+    }
+    int manyRot = 0; n = 0;
     for (auto& h : g_hits) {
         if (h.type != 3 && h.type != 4) continue;
-        if (h.count > 8) { manyRot++; continue; }
+        if (h.count > 8 || n >= 150) { manyRot++; continue; }
         FmtFloats(buf, sizeof(buf), h.m, 16);
-        Log("ROT  type%d buf=%p off=%u count=%d | %s", h.type, h.res, h.off, h.count, buf);
+        Log("ROT  type%d buf=%p bytes=%u bind=0x%x off=%u count=%d | %s", h.type, h.res, h.bytes, h.bind, h.off, h.count, buf);
+        n++;
     }
-    Log("(rotation-like matrices written more than 8 times, probably per-object, not listed: %d)", manyRot);
+    Log("(rotation-like matrices not listed: %d)", manyRot);
     int listed = 0;
     for (auto& r : g_cb) {
         if (r.writes > 8 || listed >= 80) continue;
         FmtFloats(buf, sizeof(buf), r.f, r.nf);
-        Log("CB buf=%p bytes=%u writes=%d first=[%s]", r.res, r.bytes, r.writes, buf);
+        Log("BUF buf=%p bytes=%u bind=0x%x writes=%d first=[%s]", r.res, r.bytes, r.bind, r.writes, buf);
         listed++;
     }
     Log("=== END DUMP ===");
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// ================= vtable patching =================
 template <class T>
 static void PatchVtbl(void** vtbl, int idx, T hook, T* orig) {
     DWORD old;
@@ -270,15 +310,32 @@ static void HookRealContext(IDXGISwapChain* sc) {
     if (FAILED(sc->GetDevice(__uuidof(ID3D11Device), (void**)&dev))) { Log("HookRealContext: GetDevice failed"); return; }
     ID3D11DeviceContext* ctx = nullptr;
     dev->GetImmediateContext(&ctx);
+    void** cv = nullptr;
     if (ctx) {
-        void** cv = *(void***)ctx;   // ID3D11DeviceContext: Map = 14, Unmap = 15, UpdateSubresource = 48
-        Log("real context vtable %p | dummy WARP context vtable %p | %s",
-            (void*)cv, (void*)g_dummyCv, cv == g_dummyCv ? "SAME" : "DIFFERENT");
-        PatchVtbl(cv, 14, HkMap,   &oMap);
-        PatchVtbl(cv, 15, HkUnmap, &oUnmap);
-        PatchVtbl(cv, 48, HkUpd,   &oUpd);
-        Log("Map/Unmap/UpdateSubresource hooked on the REAL immediate context (capture armed, press hotkey in-game)");
+        cv = *(void***)ctx;   // ID3D11DeviceContext: Map = 14, Unmap = 15, UpdateSubresource = 48, ExecuteCommandList = 58
+        Log("real immediate context vtable %p", (void*)cv);
+        PatchVtbl(cv, 14, HkMapT<0>,   &oMapA[0]);
+        PatchVtbl(cv, 15, HkUnmapT<0>, &oUnmapA[0]);
+        PatchVtbl(cv, 48, HkUpdT<0>,   &oUpdA[0]);
+        if (g_stage >= 5) PatchVtbl(cv, 58, HkExec, &oExec);
+        Log("immediate context hooked (Map/Unmap/UpdateSubresource%s)", g_stage >= 5 ? "/ExecuteCommandList" : "");
         ctx->Release();
+    }
+    if (g_stage >= 5) {
+        ID3D11DeviceContext* d = nullptr;
+        if (SUCCEEDED(dev->CreateDeferredContext(0, &d)) && d) {
+            void** dv = *(void***)d;
+            Log("deferred context vtable %p | %s as immediate", (void*)dv, dv == cv ? "SAME" : "DIFFERENT");
+            if (dv != cv) {
+                PatchVtbl(dv, 14, HkMapT<1>,   &oMapA[1]);
+                PatchVtbl(dv, 15, HkUnmapT<1>, &oUnmapA[1]);
+                PatchVtbl(dv, 48, HkUpdT<1>,   &oUpdA[1]);
+                Log("deferred context class hooked (Map/Unmap/UpdateSubresource)");
+            }
+            d->Release();
+        } else {
+            Log("CreateDeferredContext failed");
+        }
     }
     dev->Release();
 }
@@ -298,10 +355,11 @@ static void Report() {
         s.size(), avg, 1000.0 / avg, p99, 1000.0 / p99, s.back());
     g_ft.clear();
     if (g_stage >= 4) {
-        Log("  ctx calls per frame: Map %.1f | Unmap %.1f | UpdateSubresource %.1f",
-            (double)InterlockedExchange(&g_tMap, 0) / (double)s.size(),
-            (double)InterlockedExchange(&g_tUnmap, 0) / (double)s.size(),
-            (double)InterlockedExchange(&g_tUpd, 0) / (double)s.size());
+        double n = (double)s.size();
+        Log("  per frame: immediate Map %.1f Unmap %.1f Upd %.1f | deferred Map %.1f Unmap %.1f Upd %.1f | ExecuteCommandList %.1f",
+            (double)InterlockedExchange(&g_tMap[0], 0) / n, (double)InterlockedExchange(&g_tUnmap[0], 0) / n, (double)InterlockedExchange(&g_tUpd[0], 0) / n,
+            (double)InterlockedExchange(&g_tMap[1], 0) / n, (double)InterlockedExchange(&g_tUnmap[1], 0) / n, (double)InterlockedExchange(&g_tUpd[1], 0) / n,
+            (double)InterlockedExchange(&g_tExec, 0) / n);
     }
 }
 
@@ -349,7 +407,7 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
             bool down = (GetAsyncKeyState(g_hotkey) & 0x8000) != 0;
             if (down && !keyPrev && !g_cap) {
                 AcquireSRWLockExclusive(&g_lock);
-                g_cb.clear(); g_hits.clear(); g_pending.clear();
+                g_cb.clear(); g_hits.clear(); g_pending.clear(); g_kinds.clear();
                 g_nMap = g_nUnmap = g_nUpd = 0;
                 ReleaseSRWLockExclusive(&g_lock);
                 g_capFrames = 2;
@@ -407,8 +465,6 @@ static DWORD WINAPI InitThread(LPVOID) {
     void** scv = *(void***)sc;     // IDXGISwapChain: Present = 8
     PatchVtbl(scv, 8, HkPresent, &oPresent);
     Log("step 4: Present hooked (orig %p)", (void*)oPresent);
-
-    g_dummyCv = *(void***)ctx;
 
     ctx->Release(); dev->Release(); sc->Release();
     DestroyWindow(hw);
