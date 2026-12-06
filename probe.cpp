@@ -1,16 +1,18 @@
-// SteepVR Probe v0.7 - research tool, NOT a VR mod yet.
+// SteepVR Probe v0.8 - research tool, NOT a VR mod yet.
 // dinput8.dll proxy. Stages (steepvr_probe.ini next to the DLL, [probe] stage=N):
 //   0 = pure proxy   1 = + log line   2 = + helper thread   3 = + Present hook (frametimes)
 //   4 = + hooks Map/Unmap/UpdateSubresource on the game's real immediate context;
 //       hotkey (default F9) captures 2 frames and dumps matrix candidates + buffer kinds
 //   5 = + also hooks DEFERRED contexts (class vtable via a probe instance) and counts ExecuteCommandList
-//   6 = + memory scan on hotkey F10 (scankey): looks for perspective-projection matrices (aspect ~16:9)
-//       in the game's private heap and logs them with surrounding memory. Read-only.
+//   6 = + memory scan on hotkey F10 (scankey): finds perspective-projection matrices (aspect ~16:9) in the
+//       game's private heap, collects matrices near them, then WATCHES them for ~300 frames and logs which
+//       ones change every frame (live camera candidates). Read-only.
 // Read-only: never modifies game data. Remove by deleting dinput8.dll from the game folder.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
 #include <cstdio>
+#include <cstdint>
 #include <cstdarg>
 #include <cstring>
 #include <cmath>
@@ -49,7 +51,7 @@ static void EnsureInit() {
     g_scanKey = (int)GetPrivateProfileIntA("probe", "scankey", 0x79, ini);
     if (g_stage >= 1) {
         fopen_s(&g_log, logp, "w");
-        Log("SteepVR Probe v0.7, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
+        Log("SteepVR Probe v0.8, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
     }
     if (g_stage >= 2) CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
 }
@@ -299,7 +301,73 @@ static void Dump() {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-// ================= memory scan (stage 6) =================
+// ================= memory scan + live watch (stage 6) =================
+struct Cand { uintptr_t addr; int type; int rel; };
+static std::vector<Cand>  g_cands;
+static std::vector<float> g_prev, g_first;
+static std::vector<int>   g_chg;
+static std::vector<double> g_sum;
+static volatile LONG g_watchLeft = 0;
+static int g_watchTotal = 0;
+static volatile LONG g_scanBusy = 0;
+
+static void WatchReport() {
+    size_t n = g_cands.size();
+    int frames = g_watchTotal - 1;
+    std::vector<size_t> idx(n);
+    for (size_t i = 0; i < n; i++) idx[i] = i;
+    std::sort(idx.begin(), idx.end(), [](size_t a, size_t b) {
+        if (g_chg[a] != g_chg[b]) return g_chg[a] > g_chg[b];
+        return g_sum[a] > g_sum[b];
+    });
+    size_t live = 0;
+    for (size_t i = 0; i < n; i++) if (g_chg[i] >= (int)(frames * 0.9)) live++;
+    Log("=== WATCH RESULT: %zu candidate matrices, %zu changed in >=90%% of %d frames ===", n, live, frames);
+    std::vector<size_t> shown;
+    std::vector<int> copies;
+    for (size_t k = 0; k < n; k++) {
+        size_t i = idx[k];
+        if (g_chg[i] == 0) break;
+        bool dup = false;
+        for (size_t j = 0; j < shown.size(); j++)
+            if (memcmp(&g_prev[i * 16], &g_prev[shown[j] * 16], 64) == 0) { copies[j]++; dup = true; break; }
+        if (!dup && shown.size() < 40) { shown.push_back(i); copies.push_back(1); }
+    }
+    char buf[1024];
+    for (size_t j = 0; j < shown.size(); j++) {
+        size_t i = shown[j];
+        Log("LIVE #%zu addr=%p type%d changed=%d/%d sumDelta=%.4g identical-copies=%d relToProj=%+d",
+            j + 1, (const void*)g_cands[i].addr, g_cands[i].type, g_chg[i], frames, g_sum[i], copies[j], g_cands[i].rel);
+        FmtFloats(buf, sizeof(buf), &g_first[i * 16], 16);
+        Log("    first=[%s]", buf);
+        FmtFloats(buf, sizeof(buf), &g_prev[i * 16], 16);
+        Log("    last =[%s]", buf);
+    }
+    Log("=== END WATCH ===");
+}
+
+static void WatchStep() {
+    size_t n = g_cands.size();
+    bool first = (g_watchLeft == g_watchTotal);
+    float cur[16];
+    for (size_t i = 0; i < n; i++) {
+        if (!SafeCopy(cur, (const void*)g_cands[i].addr, 64)) continue;
+        float* p = &g_prev[i * 16];
+        if (first) {
+            memcpy(p, cur, 64);
+            memcpy(&g_first[i * 16], cur, 64);
+        } else {
+            float d = 0;
+            for (int k = 0; k < 16; k++) { float x = fabsf(cur[k] - p[k]); if (x > d) d = x; }
+            if (d > 1e-6f) { g_chg[i]++; g_sum[i] += d; }
+            memcpy(p, cur, 64);
+        }
+    }
+    if (InterlockedDecrement(&g_watchLeft) == 0) WatchReport();
+}
+
+struct Distinct { float m[16]; int count; int type; uintptr_t ex[3]; };
+
 static DWORD WINAPI ScanThread(LPVOID) {
     DWORD t0 = GetTickCount();
     Log("=== MEMORY SCAN started: perspective matrices, aspect 1.70-1.85, private RW heap ===");
@@ -309,9 +377,9 @@ static DWORD WINAPI ScanThread(LPVOID) {
     const char* maxA = (const char*)si.lpMaximumApplicationAddress;
     const size_t CH = 1 << 20;
     std::vector<char> chunk(CH);
-    std::vector<const char*> seen;
+    std::vector<uintptr_t> hits;
+    std::vector<Distinct> dist;
     size_t total = 0;
-    int hits = 0, logged = 0;
     MEMORY_BASIC_INFORMATION mbi;
     while (addr < maxA && VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
         const char* base = (const char*)mbi.BaseAddress;
@@ -331,31 +399,57 @@ static DWORD WINAPI ScanThread(LPVOID) {
                     if (t != 1 && t != 2) continue;
                     double vfov = 2.0 * atan(1.0 / b) * 57.29578;
                     if (vfov < 15.0 || vfov > 150.0) continue;
-                    const char* hit = base + off + i;
-                    if (std::find(seen.begin(), seen.end(), hit) != seen.end()) continue;
-                    seen.push_back(hit);
-                    hits++;
-                    if (logged >= 60) continue;
-                    logged++;
-                    char buf[1024];
-                    FmtFloats(buf, sizeof(buf), m, 16);
-                    Log("SCANHIT #%d addr=%p type%d aspect=%.4f vfov=%.2f deg | %s", hits, (const void*)hit, t, r, vfov, buf);
-                    float w[96];
-                    if (SafeCopy(w, hit - 192, sizeof(w))) {
-                        for (int k = 0; k < 6; k++) {
-                            FmtFloats(buf, sizeof(buf), w + k * 16, 16);
-                            Log("    win[%+d] %s", -192 + k * 64, buf);
-                        }
-                    } else {
-                        Log("    (surrounding memory not readable)");
+                    uintptr_t hit = (uintptr_t)(base + off + i);
+                    if (std::find(hits.begin(), hits.end(), hit) != hits.end()) continue;
+                    if (hits.size() < 20000) hits.push_back(hit);
+                    bool found = false;
+                    for (auto& d : dist)
+                        if (memcmp(d.m, m, 64) == 0) { if (d.count < 3) d.ex[d.count] = hit; d.count++; found = true; break; }
+                    if (!found && dist.size() < 300) {
+                        Distinct d = {}; memcpy(d.m, m, 64); d.count = 1; d.type = t; d.ex[0] = hit;
+                        dist.push_back(d);
                     }
                 }
             }
         }
         addr = base + size;
     }
-    Log("=== MEMORY SCAN done: %zu MB scanned, %d projection-like matrices (%d logged), %lu ms ===",
-        total >> 20, hits, logged, (unsigned long)(GetTickCount() - t0));
+    Log("=== MEMORY SCAN done: %zu MB scanned, %zu projection-like matrices, %zu distinct, %lu ms ===",
+        total >> 20, hits.size(), dist.size(), (unsigned long)(GetTickCount() - t0));
+    char buf[1024];
+    for (auto& d : dist) {
+        FmtFloats(buf, sizeof(buf), d.m, 16);
+        Log("DISTINCT type%d x%d vfov=%.2f ex=%p,%p,%p | %s", d.type, d.count,
+            2.0 * atan(1.0 / d.m[5]) * 57.29578,
+            (void*)d.ex[0], (void*)(d.count > 1 ? d.ex[1] : 0), (void*)(d.count > 2 ? d.ex[2] : 0), buf);
+    }
+
+    // collect matrices (projection / rotation+translation) in +-512 bytes around every hit
+    std::vector<Cand> cands;
+    const size_t WIN = 512;
+    std::vector<char> w(2 * WIN + 64);
+    for (size_t h = 0; h < hits.size() && cands.size() < 8000; h++) {
+        uintptr_t start = hits[h] - WIN;
+        if (!SafeCopy(w.data(), (const void*)start, w.size())) continue;
+        for (size_t i = 0; i + 64 <= w.size(); i += 4) {
+            int t = Classify((const float*)(w.data() + i));
+            if (t) cands.push_back({ start + i, t, (int)((intptr_t)(start + i) - (intptr_t)hits[h]) });
+        }
+    }
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.addr < b.addr; });
+    cands.erase(std::unique(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.addr == b.addr; }), cands.end());
+    if (cands.size() > 8000) cands.resize(8000);
+
+    g_cands = cands;
+    g_prev.assign(cands.size() * 16, 0.f);
+    g_first.assign(cands.size() * 16, 0.f);
+    g_chg.assign(cands.size(), 0);
+    g_sum.assign(cands.size(), 0.0);
+    g_watchTotal = 300;
+    Log("WATCH armed: %zu candidate matrices around %zu projection hits. KEEP RIDING AND TURNING for ~3 seconds.",
+        cands.size(), hits.size());
+    InterlockedExchange(&g_watchLeft, g_watchTotal);
+    InterlockedExchange(&g_scanBusy, 0);
     return 0;
 }
 
@@ -486,8 +580,12 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
         if (g_stage >= 6) {
             static bool scanPrev = false;
             bool d2 = (GetAsyncKeyState(g_scanKey) & 0x8000) != 0;
-            if (d2 && !scanPrev) CreateThread(nullptr, 0, ScanThread, nullptr, 0, nullptr);
+            if (d2 && !scanPrev && !g_scanBusy && g_watchLeft <= 0) {
+                InterlockedExchange(&g_scanBusy, 1);
+                CreateThread(nullptr, 0, ScanThread, nullptr, 0, nullptr);
+            }
             scanPrev = d2;
+            if (g_watchLeft > 0) WatchStep();
         }
     }
     return oPresent(sc, sync, flags);
