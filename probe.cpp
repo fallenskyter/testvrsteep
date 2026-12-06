@@ -1,9 +1,11 @@
-// SteepVR Probe v0.6 - research tool, NOT a VR mod yet.
+// SteepVR Probe v0.7 - research tool, NOT a VR mod yet.
 // dinput8.dll proxy. Stages (steepvr_probe.ini next to the DLL, [probe] stage=N):
 //   0 = pure proxy   1 = + log line   2 = + helper thread   3 = + Present hook (frametimes)
 //   4 = + hooks Map/Unmap/UpdateSubresource on the game's real immediate context;
 //       hotkey (default F9) captures 2 frames and dumps matrix candidates + buffer kinds
 //   5 = + also hooks DEFERRED contexts (class vtable via a probe instance) and counts ExecuteCommandList
+//   6 = + memory scan on hotkey F10 (scankey): looks for perspective-projection matrices (aspect ~16:9)
+//       in the game's private heap and logs them with surrounding memory. Read-only.
 // Read-only: never modifies game data. Remove by deleting dinput8.dll from the game folder.
 #include <windows.h>
 #include <d3d11.h>
@@ -30,6 +32,7 @@ static void Log(const char* fmt, ...) {
 static bool g_enabled = false;
 static int  g_stage = -1;
 static int  g_hotkey = 0x78;   // VK_F9
+static int  g_scanKey = 0x79;  // VK_F10
 static DWORD WINAPI InitThread(LPVOID);
 
 static void EnsureInit() {
@@ -43,9 +46,10 @@ static void EnsureInit() {
     strcpy_s(logp, dir); strcat_s(logp, "steepvr_probe.log");
     g_stage  = (int)GetPrivateProfileIntA("probe", "stage", 1, ini);
     g_hotkey = (int)GetPrivateProfileIntA("probe", "hotkey", 0x78, ini);
+    g_scanKey = (int)GetPrivateProfileIntA("probe", "scankey", 0x79, ini);
     if (g_stage >= 1) {
         fopen_s(&g_log, logp, "w");
-        Log("SteepVR Probe v0.6, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
+        Log("SteepVR Probe v0.7, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
     }
     if (g_stage >= 2) CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
 }
@@ -295,6 +299,66 @@ static void Dump() {
     ReleaseSRWLockExclusive(&g_lock);
 }
 
+// ================= memory scan (stage 6) =================
+static DWORD WINAPI ScanThread(LPVOID) {
+    DWORD t0 = GetTickCount();
+    Log("=== MEMORY SCAN started: perspective matrices, aspect 1.70-1.85, private RW heap ===");
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    const char* addr = (const char*)si.lpMinimumApplicationAddress;
+    const char* maxA = (const char*)si.lpMaximumApplicationAddress;
+    const size_t CH = 1 << 20;
+    std::vector<char> chunk(CH);
+    std::vector<const char*> seen;
+    size_t total = 0;
+    int hits = 0, logged = 0;
+    MEMORY_BASIC_INFORMATION mbi;
+    while (addr < maxA && VirtualQuery(addr, &mbi, sizeof(mbi)) == sizeof(mbi)) {
+        const char* base = (const char*)mbi.BaseAddress;
+        size_t size = mbi.RegionSize;
+        if (mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_READWRITE) {
+            for (size_t off = 0; off + 64 <= size; off += CH - 64) {
+                size_t n = std::min<size_t>(CH, size - off);
+                if (!SafeCopy(chunk.data(), base + off, n)) break;
+                total += n;
+                for (size_t i = 0; i + 64 <= n; i += 4) {
+                    const float* m = (const float*)(chunk.data() + i);
+                    float a = m[0], b = m[5];
+                    if (!(a > 0.1f && a < 20.f && b > 0.1f && b < 20.f)) continue;
+                    float r = b / a;
+                    if (r < 1.70f || r > 1.85f) continue;
+                    int t = Classify(m);
+                    if (t != 1 && t != 2) continue;
+                    double vfov = 2.0 * atan(1.0 / b) * 57.29578;
+                    if (vfov < 15.0 || vfov > 150.0) continue;
+                    const char* hit = base + off + i;
+                    if (std::find(seen.begin(), seen.end(), hit) != seen.end()) continue;
+                    seen.push_back(hit);
+                    hits++;
+                    if (logged >= 60) continue;
+                    logged++;
+                    char buf[1024];
+                    FmtFloats(buf, sizeof(buf), m, 16);
+                    Log("SCANHIT #%d addr=%p type%d aspect=%.4f vfov=%.2f deg | %s", hits, (const void*)hit, t, r, vfov, buf);
+                    float w[96];
+                    if (SafeCopy(w, hit - 192, sizeof(w))) {
+                        for (int k = 0; k < 6; k++) {
+                            FmtFloats(buf, sizeof(buf), w + k * 16, 16);
+                            Log("    win[%+d] %s", -192 + k * 64, buf);
+                        }
+                    } else {
+                        Log("    (surrounding memory not readable)");
+                    }
+                }
+            }
+        }
+        addr = base + size;
+    }
+    Log("=== MEMORY SCAN done: %zu MB scanned, %d projection-like matrices (%d logged), %lu ms ===",
+        total >> 20, hits, logged, (unsigned long)(GetTickCount() - t0));
+    return 0;
+}
+
 // ================= vtable patching =================
 template <class T>
 static void PatchVtbl(void** vtbl, int idx, T hook, T* orig) {
@@ -418,6 +482,12 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
                 Dump();
             }
             keyPrev = down;
+        }
+        if (g_stage >= 6) {
+            static bool scanPrev = false;
+            bool d2 = (GetAsyncKeyState(g_scanKey) & 0x8000) != 0;
+            if (d2 && !scanPrev) CreateThread(nullptr, 0, ScanThread, nullptr, 0, nullptr);
+            scanPrev = d2;
         }
     }
     return oPresent(sc, sync, flags);
