@@ -1,4 +1,4 @@
-// SteepVR Probe v0.8 - research tool, NOT a VR mod yet.
+// SteepVR Probe v0.9 - research tool, NOT a VR mod yet.
 // dinput8.dll proxy. Stages (steepvr_probe.ini next to the DLL, [probe] stage=N):
 //   0 = pure proxy   1 = + log line   2 = + helper thread   3 = + Present hook (frametimes)
 //   4 = + hooks Map/Unmap/UpdateSubresource on the game's real immediate context;
@@ -7,7 +7,10 @@
 //   6 = + memory scan on hotkey F10 (scankey): finds perspective-projection matrices (aspect ~16:9) in the
 //       game's private heap, collects matrices near them, then WATCHES them for ~300 frames and logs which
 //       ones change every frame (live camera candidates). Read-only.
-// Read-only: never modifies game data. Remove by deleting dinput8.dll from the game folder.
+//   7 = + NUDGE EXPERIMENT (hotkey F11, key 'nudgekey'): after F10 scan+watch, finds the live camera matrices
+//       (view matrices and their world twins), then cycles: off -> yaw 35 deg -> lift 25 m -> off by rewriting
+//       them in memory. Tells whether writing the camera in memory changes the picture. Writes only camera floats.
+// Stages 0-6 are read-only. Remove by deleting dinput8.dll from the game folder.
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
@@ -35,6 +38,7 @@ static bool g_enabled = false;
 static int  g_stage = -1;
 static int  g_hotkey = 0x78;   // VK_F9
 static int  g_scanKey = 0x79;  // VK_F10
+static int  g_nudgeKey = 0x7A; // VK_F11
 static DWORD WINAPI InitThread(LPVOID);
 
 static void EnsureInit() {
@@ -49,9 +53,10 @@ static void EnsureInit() {
     g_stage  = (int)GetPrivateProfileIntA("probe", "stage", 1, ini);
     g_hotkey = (int)GetPrivateProfileIntA("probe", "hotkey", 0x78, ini);
     g_scanKey = (int)GetPrivateProfileIntA("probe", "scankey", 0x79, ini);
+    g_nudgeKey = (int)GetPrivateProfileIntA("probe", "nudgekey", 0x7A, ini);
     if (g_stage >= 1) {
         fopen_s(&g_log, logp, "w");
-        Log("SteepVR Probe v0.8, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
+        Log("SteepVR Probe v0.9, stage %d, capture hotkey VK=0x%x: proxy loaded", g_stage, g_hotkey);
     }
     if (g_stage >= 2) CreateThread(nullptr, 0, InitThread, nullptr, 0, nullptr);
 }
@@ -453,6 +458,141 @@ static DWORD WINAPI ScanThread(LPVOID) {
     return 0;
 }
 
+// ================= nudge experiment (stage 7) =================
+struct NMat { uintptr_t addr; int type; bool view; bool hasLast; float last[16]; };
+static std::vector<NMat> g_nm;
+static volatile LONG g_nudgeMode = 0;   // 0 off, 1 yaw, 2 lift
+static volatile LONG g_nudgeRun = 0;
+
+static bool SafeWrite(void* dst, const void* src, size_t n) {
+    __try { memcpy(dst, src, n); return true; } __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+// type 3: rotation rows in m[0..10], translation in m[12..14] (row-vector convention)
+// type 4: rotation rows in m[0..10], translation in m[3], m[7], m[11] (column-vector convention)
+static void ExtractRT(const float* m, int type, double R[3][3], double t[3]) {
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) R[i][j] = m[i * 4 + j];
+    if (type == 3) { t[0] = m[12]; t[1] = m[13]; t[2] = m[14]; }
+    else           { t[0] = m[3];  t[1] = m[7];  t[2] = m[11]; }
+}
+
+// camera world position recovered from a VIEW matrix (verified numerically on the first capture)
+static void CamPosFromView(const double R[3][3], const double t[3], int type, double p[3]) {
+    for (int j = 0; j < 3; j++) {
+        double s = 0;
+        for (int k = 0; k < 3; k++) s += (type == 3) ? t[k] * R[j][k] : R[k][j] * t[k];
+        p[j] = -s;
+    }
+}
+
+static void NudgeMatrix(const float* in, float* out, const NMat& e, int mode) {
+    double R[3][3], t[3], c[3];
+    ExtractRT(in, e.type, R, t);
+    if (e.view) CamPosFromView(R, t, e.type, c); else { c[0] = t[0]; c[1] = t[1]; c[2] = t[2]; }
+    double R2[3][3], t2[3];
+    memcpy(R2, R, sizeof(R2));
+    memcpy(t2, t, sizeof(t2));
+    if (mode == 1) {                       // rotate the camera about the world vertical (Y) axis
+        const double th = 35.0 * 3.14159265358979 / 180.0, cs = cos(th), sn = sin(th);
+        const double Q[3][3] = { { cs, 0, sn }, { 0, 1, 0 }, { -sn, 0, cs } };
+        for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) {
+            double s = 0;
+            for (int k = 0; k < 3; k++) {
+                if (e.view && e.type == 3)      s += Q[i][k] * R[k][j];   // R'  = Q R
+                else if (e.view)                s += R[i][k] * Q[j][k];   // R4' = R4 Q^T
+                else if (e.type == 3)           s += R[i][k] * Q[j][k];   // Rw' = Rw Q^T
+                else                            s += Q[i][k] * R[k][j];   // Rw4' = Q Rw4
+            }
+            R2[i][j] = s;
+        }
+        if (e.view) {                      // keep the camera position, recompute translation
+            for (int j = 0; j < 3; j++) {
+                double s = 0;
+                for (int k = 0; k < 3; k++) s += (e.type == 3) ? c[k] * R2[k][j] : R2[j][k] * c[k];
+                t2[j] = -s;
+            }
+        }
+    } else if (mode == 2) {                // lift the camera 25 units along world Y
+        const double d[3] = { 0, 25, 0 };
+        if (e.view) {
+            for (int j = 0; j < 3; j++) {
+                double s = 0;
+                for (int k = 0; k < 3; k++) s += (e.type == 3) ? d[k] * R[k][j] : R[j][k] * d[k];
+                t2[j] = t[j] - s;
+            }
+        } else {
+            for (int k = 0; k < 3; k++) t2[k] = t[k] + d[k];
+        }
+    }
+    memcpy(out, in, 64);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) out[i * 4 + j] = (float)R2[i][j];
+    if (e.type == 3) { out[12] = (float)t2[0]; out[13] = (float)t2[1]; out[14] = (float)t2[2]; }
+    else             { out[3]  = (float)t2[0]; out[7]  = (float)t2[1]; out[11] = (float)t2[2]; }
+}
+
+static DWORD WINAPI NudgeThread(LPVOID) {
+    while (g_nudgeMode != 0) {
+        int mode = (int)g_nudgeMode;
+        for (auto& e : g_nm) {
+            float cur[16], out[16];
+            if (!SafeCopy(cur, (const void*)e.addr, 64)) continue;
+            if (e.hasLast && memcmp(cur, e.last, 64) == 0) continue;   // game has not written a fresh value
+            NudgeMatrix(cur, out, e, mode);
+            if (SafeWrite((void*)e.addr, out, 64)) { memcpy(e.last, out, 64); e.hasLast = true; }
+        }
+        Sleep(0);
+    }
+    InterlockedExchange(&g_nudgeRun, 0);
+    return 0;
+}
+
+struct LiveM { size_t i; int type; float m[16]; double R[3][3], t[3], p[3]; };
+
+static bool ArmNudge() {
+    if (g_cands.empty() || g_watchLeft > 0) { Log("NUDGE: press F10 first and wait for the WATCH RESULT block"); return false; }
+    int frames = g_watchTotal - 1;
+    std::vector<LiveM> v;
+    for (size_t i = 0; i < g_cands.size() && v.size() < 1500; i++) {
+        int ty = g_cands[i].type;
+        if ((ty != 3 && ty != 4) || g_chg[i] < frames / 5) continue;
+        LiveM e = {};
+        e.i = i; e.type = ty;
+        if (!SafeCopy(e.m, (const void*)g_cands[i].addr, 64)) continue;
+        if (Classify(e.m) != ty) continue;
+        ExtractRT(e.m, ty, e.R, e.t);
+        CamPosFromView(e.R, e.t, ty, e.p);
+        v.push_back(e);
+    }
+    auto dist = [](const double* a, const double* b) {
+        return sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+    };
+    int best = -1, bestScore = 0, bestV = 0, bestW = 0;
+    for (size_t a = 0; a < v.size(); a++) {
+        int views = 0, worlds = 0;
+        for (size_t b = 0; b < v.size(); b++) {
+            if (dist(v[b].p, v[a].p) < 3.0) views++;
+            if (dist(v[b].t, v[a].p) < 3.0) worlds++;
+        }
+        if (views >= 1 && worlds >= 1 && views + worlds > bestScore) { best = (int)a; bestScore = views + worlds; bestV = views; bestW = worlds; }
+    }
+    if (best < 0) { Log("NUDGE: could not match a view matrix with a world twin (%zu live matrices)", v.size()); return false; }
+    const double* pref = v[best].p;
+    g_nm.clear();
+    for (auto& e : v) {
+        NMat n = {};
+        n.addr = g_cands[e.i].addr; n.type = e.type;
+        if (dist(e.p, pref) < 3.0) n.view = true;
+        else if (dist(e.t, pref) < 3.0) n.view = false;
+        else continue;
+        g_nm.push_back(n);
+    }
+    Log("NUDGE armed: camera world position (%.1f, %.1f, %.1f); %d view matrices + %d world matrices will be rewritten (%zu total)",
+        pref[0], pref[1], pref[2], bestV, bestW, g_nm.size());
+    for (size_t k = 0; k < g_nm.size() && k < 12; k++)
+        Log("    %s type%d addr=%p", g_nm[k].view ? "VIEW " : "WORLD", g_nm[k].type, (const void*)g_nm[k].addr);
+    return !g_nm.empty();
+}
+
 // ================= vtable patching =================
 template <class T>
 static void PatchVtbl(void** vtbl, int idx, T hook, T* orig) {
@@ -586,6 +726,22 @@ static HRESULT STDMETHODCALLTYPE HkPresent(IDXGISwapChain* sc, UINT sync, UINT f
             }
             scanPrev = d2;
             if (g_watchLeft > 0) WatchStep();
+        }
+        if (g_stage >= 7) {
+            static bool nPrev = false;
+            bool d3 = (GetAsyncKeyState(g_nudgeKey) & 0x8000) != 0;
+            if (d3 && !nPrev) {
+                LONG cur = g_nudgeMode;
+                LONG nxt = (cur + 1) % 3;
+                if (cur == 0 && !ArmNudge()) nxt = 0;
+                InterlockedExchange(&g_nudgeMode, nxt);
+                Log("NUDGE mode=%ld (%s)", (long)nxt, nxt == 0 ? "off" : nxt == 1 ? "yaw 35 deg" : "lift 25 units");
+                if (nxt != 0 && !g_nudgeRun) {
+                    InterlockedExchange(&g_nudgeRun, 1);
+                    CreateThread(nullptr, 0, NudgeThread, nullptr, 0, nullptr);
+                }
+            }
+            nPrev = d3;
         }
     }
     return oPresent(sc, sync, flags);
